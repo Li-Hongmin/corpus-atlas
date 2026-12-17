@@ -270,7 +270,31 @@ def parser() -> argparse.ArgumentParser:
     export.add_argument("path")
     export.add_argument("--output")
     export.set_defaults(run=command_export)
+    from .locate import locate
+    locator = commands.add_parser("locate", help="find candidate PDF pages locally")
+    locator.add_argument("pdf")
+    locator.add_argument("phrase")
+    locator.add_argument("--ocr", type=int, nargs="+", default=[], metavar="PAGE")
+    locator.add_argument("--lang", default="eng")
+    locator.set_defaults(run=locate)
     add_scholarly_parsers(commands)
+    # Keep the integrity command here; the scholarly parser supplies its base options.
+    check_parser = commands.choices["paper"]._subparsers._group_actions[0].choices["check"]
+    check_parser.add_argument("--quick", action="store_true", help="check existence, size and extension without reading file contents (not SHA256 verification)")
+    check_parser.add_argument("--online", action="store_true", help="opt in to exact-SHA256 recovery from recorded public HTTPS URLs")
+    check_parser.add_argument("--email")
+    def run_check(args):
+        from . import fulltext as ft
+        if args.quick and (args.online or args.restore_from or args.apply):
+            check_parser.error("--quick cannot be combined with recovery or --apply")
+        root, database = workspace(args.path)
+        with connect(database) as connection:
+            report = ft.check(connection, root,
+                              Path(args.restore_from).expanduser().resolve() if args.restore_from else None,
+                              args.apply, quick=args.quick, online=args.online,
+                              email=ft.resolve_email(args.email))
+        print(json.dumps(sanitize_obj(report), ensure_ascii=False, indent=2))
+    check_parser.set_defaults(run=run_check)
     return root
 
 

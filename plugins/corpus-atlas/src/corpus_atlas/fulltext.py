@@ -401,6 +401,13 @@ def iter_candidates(paper: dict[str, Any], email: str | None = None):
 def fetch_fulltext(paper: dict[str, Any], email: str | None = None, accept=None) -> dict[str, Any]:
     """Try each legal candidate in order; return the first real PDF or all failures.
     ``accept(candidate)`` may veto candidates (e.g. preprint servers)."""
+    from .shared import configured_cache
+    cache = configured_cache() if accept is None else None
+    cached = cache.get(paper) if cache else None
+    if cached and cached['body'].startswith(b'%PDF-'):
+        return {"status": "downloaded", "candidate": {"url": "", "source": "shared-cache",
+                "license": "unspecified (cached attachment)"}, "body": cached['body'],
+                "content_type": cached['content_type'], "attempts": [], "transport": "shared-cache"}
     attempts: list[dict[str, str]] = []
     candidates = []
     for candidate in iter_candidates(paper, email):
@@ -414,9 +421,13 @@ def fetch_fulltext(paper: dict[str, Any], email: str | None = None, accept=None)
         if response.status == 200 and response.body.startswith(b"\x1f\x8b"):
             extracted = pdf_from_package(response.body)
             if extracted:
+                if cache:
+                    cache.put(paper, 'main', extracted, 'application/pdf')
                 return {"status": "downloaded", "candidate": candidate, "body": extracted,
                         "content_type": "application/pdf (from OA package)", "attempts": attempts}
         if response.status == 200 and response.body.startswith(b"%PDF-"):
+            if cache:
+                cache.put(paper, 'main', response.body, 'application/pdf')
             return {"status": "downloaded", "candidate": candidate, "body": response.body,
                     "content_type": response.content_type or "application/pdf", "attempts": attempts}
         if response.status == 200:
@@ -549,7 +560,19 @@ def retrieve_all(connection: sqlite3.Connection, root: Path, email: str | None, 
         papers = [p for p in papers if p["fulltext_status"] != "oa-retrieval-failed"]
     if limit:
         papers = papers[:limit]
-    prefetch_metadata([p["doi"] for p in papers if p.get("doi")], email)
+    from .shared import configured_cache
+    cache = configured_cache()
+    cached_outcomes = []
+    pending = []
+    for paper in papers:
+        hit = cache.get(paper) if cache else None
+        if hit and hit['body'].startswith(b'%PDF-'):
+            cached_outcomes.append((paper, {"status": "downloaded", "body": hit['body'],
+                "content_type": hit['content_type'], "attempts": [], "transport": "shared-cache",
+                "candidate": {"url": "", "source": "shared-cache", "license": "unspecified (cached attachment)"}}))
+        else:
+            pending.append(paper)
+    prefetch_metadata([p["doi"] for p in pending if p.get("doi")], email)
     already = connection.execute("SELECT COUNT(*) FROM papers WHERE fulltext_status='local-fulltext'").fetchone()[0]
     results = []
     from . import transport as tr
@@ -557,12 +580,15 @@ def retrieve_all(connection: sqlite3.Connection, root: Path, email: str | None, 
     notes: list[str] = []
 
     def outcomes():
+        yield from cached_outcomes
+        if not pending:
+            return
         if chosen == "aria2":
             try:
-                done_map, fallback = _aria2_outcomes(papers, root, email, max_workers, connections)
+                done_map, fallback = _aria2_outcomes(pending, root, email, max_workers, connections)
             except tr.Aria2Unavailable as error:
                 notes.append(f"{error}; fell back to python transport")
-                yield from _python_outcomes(papers, email, max_workers)
+                yield from _python_outcomes(pending, email, max_workers)
                 return
             by_id = {p["id"]: p for p in papers}
             for pid, outcome in done_map.items():
@@ -577,12 +603,14 @@ def retrieve_all(connection: sqlite3.Connection, root: Path, email: str | None, 
                 outcome["transport"] = "aria2+python-fallback" if outcome["status"] == "downloaded" else "aria2"
                 yield paper, outcome
         else:
-            yield from _python_outcomes(papers, email, max_workers)
+            yield from _python_outcomes(pending, email, max_workers)
 
     for done, (paper, outcome) in enumerate(outcomes(), 1):
         row = {"citation_key": paper["citation_key"], "doi": paper["doi"], "title": paper["title"], "status": outcome["status"],
                "attempts": outcome["attempts"], "transport": outcome.get("transport", chosen)}
         if outcome["status"] == "downloaded":
+            if cache:
+                cache.put(paper, 'main', outcome['body'], 'application/pdf')
             candidate = outcome["candidate"]
             stored = store_file(connection, root, paper, "main", outcome["body"], candidate["url"], candidate["source"],
                                 candidate["license"], outcome["content_type"])
@@ -665,7 +693,21 @@ def _supplement_job(paper: dict[str, Any], listed: list[dict[str, str]], email: 
                     fetch=None) -> dict[str, Any]:
     """Network-only work for one paper (thread-safe); storage happens in the caller.
     ``fetch`` defaults to the Python fetcher; the aria2 transport defers file URLs."""
-    fetch = fetch or _fetch_supplement
+    fetcher = fetch or _fetch_supplement
+    from .shared import configured_cache
+    cache = configured_cache() if apply else None
+
+    def fetch(url, source, license_name, filename, contact):
+        # Hash the full URL rather than storing signed URLs or collapsing distinct files.
+        attachment_id = hashlib.sha256(url.encode()).hexdigest()
+        hit = cache.get(paper, 'supplement', attachment_id=attachment_id) if cache else None
+        if hit:
+            return {**hit, 'url': url, 'source': source, 'license': license_name, 'name': filename}
+        item = fetcher(url, source, license_name, filename, contact)
+        if cache and 'body' in item:
+            cache.put(paper, 'supplement', item['body'], item['content_type'], attachment_id=attachment_id)
+        return item
+
     from .library import publisher_supplement_links
     job: dict[str, Any] = {"citation_key": paper["citation_key"], "items": [], "errors": [], "sources": []}
     for link in listed:
@@ -1008,13 +1050,21 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def check(connection: sqlite3.Connection, root: Path, restore_from: Path | None, apply: bool) -> dict[str, Any]:
+def check(connection: sqlite3.Connection, root: Path, restore_from: Path | None, apply: bool,
+          quick: bool = False, online: bool = False, email: str | None = None) -> dict[str, Any]:
+    root = root.resolve()
+    if quick and (restore_from or apply or online):
+        raise ValueError("quick checks cannot restore files; run a full SHA256 check")
     problems = []
     for row in connection.execute("SELECT f.*, p.citation_key FROM paper_files f JOIN papers p ON p.id=f.paper_id ORDER BY local_file"):
         path = root / row["local_file"]
-        if not path.is_file():
+        if Path(row["local_file"]).is_absolute() or not path.resolve().is_relative_to(root):
+            problems.append({"file": row["local_file"], "sha256": row["sha256"], "problem": "unsafe-path"})
+        elif not path.is_file():
             problems.append({"file": row["local_file"], "sha256": row["sha256"], "problem": "missing"})
-        elif file_sha256(path) != row["sha256"]:
+        elif quick and path.stat().st_size != row["bytes"]:
+            problems.append({"file": row["local_file"], "sha256": row["sha256"], "problem": "size-mismatch"})
+        elif not quick and file_sha256(path) != row["sha256"]:
             problems.append({"file": row["local_file"], "sha256": row["sha256"], "problem": "sha256-mismatch"})
         elif not Path(row["local_file"]).suffix:
             problems.append({"file": row["local_file"], "sha256": row["sha256"], "problem": "no-extension"})
@@ -1027,7 +1077,7 @@ def check(connection: sqlite3.Connection, root: Path, restore_from: Path | None,
                 index.setdefault(file_sha256(candidate), candidate)
         for problem in problems:
             source = index.get(problem["sha256"])
-            if source and problem["problem"] != "no-extension":
+            if source and problem["problem"] in {"missing", "sha256-mismatch"}:
                 action = {"file": problem["file"], "restore_from": source.name, "applied": False}
                 if apply:
                     target = root / problem["file"]
@@ -1035,8 +1085,82 @@ def check(connection: sqlite3.Connection, root: Path, restore_from: Path | None,
                     shutil.copy2(source, target)
                     action["applied"] = True
                 restores.append(action)
+    if online:
+        import ipaddress
+        import socket
+
+        def public_url(url):
+            parsed = urllib.parse.urlsplit(url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                    or parsed.fragment or sanitize_url(url) != url or parsed.port not in (None, 443)):
+                raise ValueError("not a public credential-free HTTPS URL")
+            addresses = socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)
+            if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+                raise ValueError("non-public destination")
+
+        import http.client
+
+        class PublicHTTPS(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                public_url(req.full_url)
+                def connection(host, **kwargs):
+                    conn = http.client.HTTPSConnection(host, **kwargs)
+                    # Pin the actual connection, not just a preceding DNS lookup.
+                    def create(address, timeout=60, source_address=None, **options):
+                        addresses = socket.getaddrinfo(address[0], address[1], type=socket.SOCK_STREAM)
+                        if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+                            raise ValueError("non-public destination")
+                        return socket.create_connection((addresses[0][4][0], address[1]), timeout, source_address)
+                    conn._create_connection = create
+                    return conn
+                return self.do_open(connection, req, context=ssl_context())
+
+        class PublicRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                public_url(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        recovered = {r["file"] for r in restores}
+        for problem in problems:
+            if problem["problem"] not in {"missing", "sha256-mismatch"} or problem["file"] in recovered:
+                continue
+            row = connection.execute("SELECT * FROM paper_files WHERE local_file=? AND sha256=? LIMIT 1",
+                                     (problem["file"], problem["sha256"])).fetchone()
+            action = {"file": problem["file"], "restore_from": "online", "applied": False}
+            try:
+                if not re.fullmatch(r"[0-9a-f]{64}", problem["sha256"]):
+                    raise ValueError("invalid recorded SHA256")
+                url = row["source_url"]
+                public_url(url)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), PublicRedirect(),
+                                                    PublicHTTPS(context=ssl_context()))
+                request = urllib.request.Request(url, headers={"User-Agent": user_agent(email, api=False)})
+                with opener.open(request, timeout=60) as response:
+                    public_url(response.geturl())
+                    body = response.read(MAX_BYTES + 1)
+                    if response.status != 200 or len(body) > MAX_BYTES:
+                        raise ValueError("download failed or exceeds size limit")
+                if hashlib.sha256(body).hexdigest() != problem["sha256"]:
+                    raise ValueError("download SHA256 does not match recorded bytes")
+                if apply:
+                    target = root / problem["file"]
+                    if not target.resolve().is_relative_to(root):
+                        raise ValueError("unsafe target path")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+                    try:
+                        with temporary.open("xb") as handle:
+                            handle.write(body)
+                        os.replace(temporary, target)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    action["applied"] = True
+            except (OSError, ValueError, urllib.error.URLError):
+                action["error"] = "online recovery failed (unsafe URL, network failure or SHA256 mismatch)"
+            restores.append(action)
     files = connection.execute("SELECT COUNT(*) FROM paper_files").fetchone()[0]
     return {"files": files, "ok": files - len(problems), "problems": problems,
+            "verification": "size-only" if quick else "sha256",
             "papers_claiming_fulltext_without_file": claimed, "restore": restores}
 
 

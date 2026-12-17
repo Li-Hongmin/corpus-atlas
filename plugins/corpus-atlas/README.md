@@ -1,5 +1,12 @@
 # Corpus Atlas
 
+### Reuse and verification
+
+- `paper discover DIR --query TERM --provider pubmed` also accepts `datacite` and `aixiv` alongside the existing providers. PubMed returns summary metadata, not full abstracts.
+- Set `CORPUS_ATLAS_SHARED_CACHE` to a trusted private directory to reuse verified main files across workspaces by stable identifier. This is optional, stores actual bytes, and does not merge project notes. Some supplementary download routes bypass it.
+- `paper check DIR --quick` skips hashes. Omit the flag for full checks. `paper check DIR --online` opts into recovery from recorded public HTTPS sources; review first, then add `--apply` for exact SHA-256 matches only.
+- `corpus-atlas locate article.pdf "short phrase" --ocr 2 3` returns candidate PDF pages using Poppler plus optional Tesseract OCR on selected pages. Verify against the page image.
+
 Corpus Atlas turns searches into durable, local-first investigation workspaces. It stores source
 provenance, atomic claims, evidence relationships, timestamps, and optional local attachments without
 requiring a hosted account.

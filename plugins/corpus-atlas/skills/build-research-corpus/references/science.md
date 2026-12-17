@@ -12,3 +12,10 @@ references, and citations even if retrieval fails. Record main text and suppleme
 Build maps concentrically from anchor papers through backward references, forward citations, recent
 search windows, neighboring terminology, and searches designed to challenge the emerging account.
 Stop a branch at conceptual saturation, not an arbitrary paper count.
+## Verify the source, then the claim
+
+Start with a decision and exclusions. Iterate synonyms and neighboring fields, trace references and citations, search for contradictory and negative results. Stop a branch when further sources add no material mechanism, boundary or counterexample. Record search dates, providers, actual queries and coverage limitations. Cache admitted records even when files are unavailable. Keep project judgements separate from reusable bibliographic facts.
+
+Resolve DOI, title, authors, year and version together. A Crossref miss is not evidence of fabrication: check DataCite and the DOI landing page. Inspect publisher corrections, withdrawals and retraction notices before relying on a record. For AI-assisted mathematics include aiXiv problem timelines and repository-only preprints; verify priority against dated originals, not index labels or community reproduction flags. A failed search never proves novelty.
+
+Use `corpus-atlas locate article.pdf "short phrase"` (Poppler) to search both reading orders with ligature normalization. For scans add `--ocr 3 4 --lang eng` (Tesseract; explicit 1-based PDF pages). Record both PDF and printed pages; inspect page images for formulas, signs, subscripts and hypotheses. A match is a locator, not confirmation; a miss is inconclusive. Split compound claims and record each claim's source version, locator, scope, evidence tier and conflicts. Distinguish what the authors state from what their evidence establishes.

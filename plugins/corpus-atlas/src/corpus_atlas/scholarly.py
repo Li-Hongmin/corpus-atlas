@@ -218,10 +218,61 @@ def openalex_abstract(index: Any) -> str | None:
 
 
 def discover(query: str, provider: str, limit: int) -> list[dict[str, Any]]:
+    if provider not in {"openalex", "crossref", "semanticscholar", "datacite", "pubmed", "aixiv"}:
+        raise ValueError(f"Unknown discovery provider: {provider}")
+    limit = max(1, min(limit, 100))
     encoded = urllib.parse.quote(query)
+    if provider == "pubmed":
+        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+        data = request_json(base + "esearch.fcgi?" + urllib.parse.urlencode({"db": "pubmed", "term": query, "retmode": "json", "retmax": limit}))
+        if data.get("error") or data.get("esearchresult", {}).get("ERROR"):
+            raise ValueError(f"PubMed search error: {data}")
+        ids = data.get("esearchresult", {}).get("idlist", [])[:limit]
+        if not ids:
+            return []
+        data = request_json(base + "esummary.fcgi?" + urllib.parse.urlencode({"db": "pubmed", "id": ",".join(ids), "retmode": "json"}))
+        if data.get("error"):
+            raise ValueError(f"PubMed summary error: {data['error']}")
+        rows = []
+        for pmid in ids:
+            work = data.get("result", {}).get(pmid, {})
+            if not work.get("title"):
+                continue
+            year = re.search(r"\b(?:19|20)\d{2}\b", work.get("pubdate") or work.get("epubdate") or "")
+            rows.append({"title": work["title"], "authors": authors_list(work.get("authors")),
+                         "year": int(year.group()) if year else None, "pmid": pmid,
+                         "doi": next((i.get("value") for i in work.get("articleids", []) if i.get("idtype") == "doi"), None),
+                         "venue": work.get("fulljournalname") or work.get("source"),
+                         "publisher": work.get("publishername"), "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                         "metadata_source": "PubMed"})
+        return rows
+    if provider == "aixiv":
+        data = request_json("https://aixiv.online/api/v1/papers?" + urllib.parse.urlencode({"q": query, "limit": limit}))
+        rows = []
+        for work in data.get("papers", [])[:limit]:
+            year = re.search(r"\b(?:19|20)\d{2}\b", work.get("published") or "")
+            rows.append({"title": work.get("title"), "authors": authors_list(work.get("authors")),
+                         "year": int(year.group()) if year else None, "aixiv_id": work.get("aixiv_id"),
+                         "url": work.get("url"), "abstract": work.get("abstract"), "metadata_source": "aiXiv",
+                         "withdrawn": work.get("withdrawn", False), "reproduction_status": work.get("reproduction_status")})
+        return rows
     if provider == "semanticscholar":
         from .fulltext import semantic_scholar_search
         return semantic_scholar_search(query, limit)
+    if provider == "datacite":
+        data = request_json("https://api.datacite.org/dois?" + urllib.parse.urlencode({"query": query, "page[size]": limit}))
+        rows = []
+        for item in data.get("data", []):
+            work = item.get("attributes") or {}
+            rows.append({"title": next((t.get("title") for t in work.get("titles", []) if t.get("title")), ""),
+                         "authors": [c.get("name") or " ".join(filter(None, [c.get("givenName"), c.get("familyName")])) for c in work.get("creators", [])],
+                         "year": work.get("publicationYear"), "doi": work.get("doi") or item.get("id"),
+                         "publisher": work.get("publisher"), "venue": (work.get("container") or {}).get("title"),
+                         "url": work.get("url"),
+                         "abstract": next((d.get("description") for d in work.get("descriptions", []) if d.get("descriptionType") == "Abstract"), None),
+                         "references": [r["relatedIdentifier"] for r in work.get("relatedIdentifiers", []) if r.get("relationType") in {"References", "Cites"} and r.get("relatedIdentifier")],
+                         "metadata_source": "DataCite"})
+        return rows
     if provider == "openalex":
         data = request_json(f"https://api.openalex.org/works?search={encoded}&per-page={limit}")
         rows = []
@@ -265,7 +316,7 @@ def add_scholarly_parsers(commands: argparse._SubParsersAction) -> None:
     br = paper.add_parser("import-browser-results", help="ingest files fetched manually/in a browser (preview by default)"); br.add_argument("path"); br.add_argument("--from", dest="input", required=True); br.add_argument("--apply", action="store_true")
     q = paper.add_parser("browser-queue", help="show reports/browser-queue.csv (manual/browser retrieval worklist)"); q.add_argument("path")
     norm = paper.add_parser("normalize", help="canonical citation keys and attachment names (preview by default)"); norm.add_argument("path"); norm.add_argument("--apply", action="store_true")
-    discover_p = paper.add_parser("discover"); discover_p.add_argument("path"); discover_p.add_argument("--query", required=True); discover_p.add_argument("--provider", choices=("openalex", "crossref", "semanticscholar"), default="openalex"); discover_p.add_argument("--limit", type=int, default=10); discover_p.add_argument("--cache", action="store_true")
+    discover_p = paper.add_parser("discover"); discover_p.add_argument("path"); discover_p.add_argument("--query", required=True); discover_p.add_argument("--provider", choices=("openalex", "crossref", "semanticscholar", "datacite", "pubmed", "aixiv"), default="openalex"); discover_p.add_argument("--limit", type=int, default=10); discover_p.add_argument("--cache", action="store_true")
     search = paper.add_parser("search"); search.add_argument("path"); search.add_argument("query")
     retrieve = paper.add_parser("retrieve"); retrieve.add_argument("path"); retrieve.add_argument("--paper", required=True); retrieve.add_argument("--url", help="explicit legal URL; omit to auto-resolve OA locations"); retrieve.add_argument("--license"); retrieve.add_argument("--source"); retrieve.add_argument("--role", choices=("main", "supplement"), default="main"); retrieve.add_argument("--filename")
     retrieve.add_argument("--no-fallback", action="store_true", help="do not try alternative OA locations when the URL fails"); retrieve.add_argument("--email")
